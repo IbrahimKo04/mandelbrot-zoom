@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Mandelbrot Zoom</title>
+    <style>
+        body, html { 
+            margin: 0; 
+            padding: 0; 
+            overflow: hidden; 
+            background: #000; 
+        }
+        canvas { 
+            display: block; 
+            width: 100vw; 
+            height: 100vh; 
+        }
+        #controls {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+        }
+        button {
+            background: rgba(255, 255, 255, 0.9);
+            border: none;
+            padding: 12px 24px;
+            font-size: 16px;
+            font-weight: bold;
+            border-radius: 8px;
+            cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+            transition: all 0.2s;
+        }
+        button:hover {
+            background: rgba(255, 255, 255, 1);
+            transform: translateY(-2px);
+            box-shadow: 0 6px 8px rgba(0, 0, 0, 0.4);
+        }
+        button:active {
+            transform: translateY(0);
+        }
+    </style>
+</head>
+<body>
+    <canvas id="webgl-canvas"></canvas>
+    <div id="controls">
+        <button id="playPauseBtn">⏸ Pause</button>
+    </div>
+    
+    <script type="module">
+        const vertexShaderSource = `
+            attribute vec2 a_position;
+            void main() {
+                gl_Position = vec4(a_position, 0.0, 1.0);
+            }
+        `;
+
+        const fragmentShaderSource = `
+            precision highp float;
+
+            uniform vec2 u_resolution;
+            uniform vec2 u_center;
+            uniform float u_zoom;
+            uniform int u_maxIterations;
+            uniform float u_time;
+
+            vec3 hsv2rgb(vec3 c) {
+                vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+                return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+            }
+
+            float mandelbrot(vec2 c, out float smoothIter) {
+                vec2 z = vec2(0.0);
+                int iter = 0;
+                
+                for (int i = 0; i < 700; i++) {
+                    z = vec2(
+                        z.x * z.x - z.y * z.y + c.x,
+                        2.0 * z.x * z.y + c.y
+                    );
+                    
+                    iter = i;
+                    float zMag = dot(z, z);
+                    
+                    if (zMag > 256.0) {
+                        smoothIter = float(i) - log2(log2(zMag));
+                        return smoothIter;
+                    }
+                }
+                
+                smoothIter = float(iter);
+                return smoothIter;
+            }
+
+            void main() {
+                vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution.xy) / u_resolution.y;
+                
+                // Apply perspective transformation for 3D effect
+                float perspective = 1.0 - uv.y * 0.3;
+                uv.x *= perspective;
+                
+                vec2 c = u_center + uv / u_zoom;
+                
+                // Calculate main point
+                float smoothIter;
+                float height = mandelbrot(c, smoothIter);
+                
+                // Calculate neighboring points for normal mapping (fake derivatives)
+                float offset = 0.5 / (u_zoom * u_resolution.y);
+                float smoothIterX, smoothIterY;
+                float heightX = mandelbrot(c + vec2(offset, 0.0), smoothIterX);
+                float heightY = mandelbrot(c + vec2(0.0, offset), smoothIterY);
+                
+                // Calculate surface normal
+                vec3 normal = normalize(vec3(
+                    (height - heightX) * 50.0,
+                    (height - heightY) * 50.0,
+                    1.0
+                ));
+                
+                // Lighting setup
+                vec3 lightDir = normalize(vec3(0.5, -0.3, 0.8));
+                vec3 viewDir = normalize(vec3(0.0, 0.0, 1.0));
+                vec3 halfDir = normalize(lightDir + viewDir);
+                
+                // Diffuse lighting
+                float diffuse = max(dot(normal, lightDir), 0.0);
+                diffuse = diffuse * 0.7 + 0.3; // Add ambient
+                
+                // Specular lighting
+                float specular = pow(max(dot(normal, halfDir), 0.0), 32.0);
+                specular *= 0.5;
+                
+                // Rim lighting for depth
+                float rim = 1.0 - max(dot(normal, viewDir), 0.0);
+                rim = pow(rim, 3.0) * 0.3;
+                
+                // Color based on iteration depth
+                float depth = smoothIter / float(u_maxIterations);
+                
+                vec3 color;
+                if (smoothIter >= float(u_maxIterations) - 1.0) {
+                    // Inside the set - dark with subtle color
+                    color = vec3(0.0, 0.0, 0.05);
+                } else {
+                    // Outside the set - vibrant colors
+                    float hue = fract(depth * 3.0 + u_time * 0.05);
+                    float sat = 0.8;
+                    float val = 0.9;
+                    color = hsv2rgb(vec3(hue, sat, val));
+                }
+                
+                // Apply lighting
+                color = color * diffuse + vec3(1.0) * specular + color * rim;
+                
+                // Depth fog for distance
+                float fog = smoothstep(0.0, 1.0, 1.0 - perspective);
+                color = mix(color, vec3(0.0), fog * 0.4);
+                
+                // Add atmospheric perspective
+                float altitude = smoothstep(0.0, float(u_maxIterations), smoothIter);
+                vec3 skyColor = vec3(0.1, 0.1, 0.2);
+                color = mix(color, skyColor, altitude * 0.2);
+                
+                gl_FragColor = vec4(color, 1.0);
+            }
+        `;
+
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            const success = gl.getShaderParameter(shader, gl.COMPILE_STATUS);
+            if (success) {
+                return shader;
+            }
+            
+            console.error(`Error compiling shader:`, gl.getShaderInfoLog(shader));
+            gl.deleteShader(shader);
+            return undefined;
+        }
+
+        function createProgram(gl, vertexShader, fragmentShader) {
+            const program = gl.createProgram();
+            gl.attachShader(program, vertexShader);
+            gl.attachShader(program, fragmentShader);
+            gl.linkProgram(program);
+            const success = gl.getProgramParameter(program, gl.LINK_STATUS);
+            if (success) {
+                return program;
+            }
+         
+            console.error("Error linking program:", gl.getProgramInfoLog(program));
+            gl.deleteProgram(program);
+            return undefined;
+        }
+
+        function main() {
+            const canvas = document.getElementById('webgl-canvas');
+            const gl = canvas.getContext('webgl');
+            if (!gl) {
+                alert("WebGL isn't supported!");
+                return;
+            }
+
+            const vertexShader = createShader(gl, gl.VERTEX_SHADER, vertexShaderSource);
+            const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSource);
+
+            if (!vertexShader || !fragmentShader) {
+                console.error("Shader compilation failed. Cannot create program.");
+                return;
+            }
+
+            const program = createProgram(gl, vertexShader, fragmentShader);
+            if (!program) {
+                console.error("Program linking failed.");
+                return;
+            }
+
+            const positionAttributeLocation = gl.getAttribLocation(program, "a_position");
+            const resolutionUniformLocation = gl.getUniformLocation(program, "u_resolution");
+            const centerUniformLocation = gl.getUniformLocation(program, "u_center");
+            const zoomUniformLocation = gl.getUniformLocation(program, "u_zoom");
+            const maxIterUniformLocation = gl.getUniformLocation(program, "u_maxIterations");
+            const timeUniformLocation = gl.getUniformLocation(program, "u_time");
+
+            const positionBuffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+            const positions = [
+                -1, -1, 1, -1, -1, 1,
+                -1, 1, 1, -1, 1, 1,
+            ];
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);
+
+            let zoom = 1.0;
+            const center = [-0.743643887037151, 0.131825904205330];
+            let startTime = performance.now();
+            let pausedTime = 0;
+            let isPaused = false;
+
+            // Play/Pause button
+            const playPauseBtn = document.getElementById('playPauseBtn');
+            playPauseBtn.addEventListener('click', () => {
+                isPaused = !isPaused;
+                if (isPaused) {
+                    playPauseBtn.textContent = '▶ Play';
+                    pausedTime = performance.now() - startTime;
+                } else {
+                    playPauseBtn.textContent = '⏸ Pause';
+                    startTime = performance.now() - pausedTime;
+                }
+            });
+
+            function render(now) {
+                if (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight) {
+                    canvas.width = canvas.clientWidth;
+                    canvas.height = canvas.clientHeight;
+                    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+                }
+
+                gl.clearColor(0, 0, 0, 0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+
+                gl.useProgram(program);
+
+                gl.enableVertexAttribArray(positionAttributeLocation);
+                gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+                gl.vertexAttribPointer(positionAttributeLocation, 2, gl.FLOAT, false, 0, 0);
+
+                let elapsedTime;
+                if (isPaused) {
+                    elapsedTime = pausedTime / 1000.0;
+                } else {
+                    elapsedTime = (now - startTime) / 1000.0;
+                }
+                
+                // Exponential zoom into the single point
+                zoom = Math.pow(1.15, elapsedTime);
+                const maxIterations = Math.max(50, Math.min(700, Math.floor(100 + Math.log(zoom) * 25)));
+
+                gl.uniform2f(resolutionUniformLocation, gl.canvas.width, gl.canvas.height);
+                gl.uniform2f(centerUniformLocation, center[0], center[1]);
+                gl.uniform1f(zoomUniformLocation, zoom);
+                gl.uniform1i(maxIterUniformLocation, maxIterations);
+                gl.uniform1f(timeUniformLocation, elapsedTime);
+
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+                requestAnimationFrame(render);
+            }
+
+            requestAnimationFrame(render);
+        }
+
+        main();
+    </script>
+</body>
+</html>
